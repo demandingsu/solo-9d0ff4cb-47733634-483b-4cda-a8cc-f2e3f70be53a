@@ -1,27 +1,42 @@
 ============================= test session starts ==============================
-platform linux -- Python 3.11.2, pytest-9.2.0, pluggy-1.7.0 -- /tmp/pyenv/bin/python
+platform linux -- Python 3.11.2, pytest-9.2.0, pluggy-1.7.0 -- /usr/bin/python3
 cachedir: .pytest_cache
 rootdir: /workspace
 plugins: anyio-4.16.0
-collecting ... collected 12 items
+collecting ... collected 27 items
 
-tests/test_adjudication.py::test_initial_state_all_pending_doors_closed PASSED [  8%]
-tests/test_adjudication.py::test_check_effective_only_when_all_doors_closed PASSED [ 16%]
-tests/test_adjudication.py::test_open_triggers_whole_component_and_close_is_sticky PASSED [ 25%]
-tests/test_adjudication.py::test_static_component_propagates_transitively PASSED [ 33%]
-tests/test_adjudication.py::test_disconnected_components_do_not_cross PASSED [ 41%]
-tests/test_adjudication.py::test_same_timestamp_tie_breaks_by_registration_order PASSED [ 50%]
-tests/test_adjudication.py::test_backfill_pending_then_check_then_apply_rejudges_all PASSED [ 58%]
-tests/test_adjudication.py::test_one_shot_backfill_failure_leaves_original_records PASSED [ 66%]
-tests/test_adjudication.py::test_duplicate_backfill_rejected PASSED      [ 75%]
-tests/test_adjudication.py::test_cancel_pending_backfill PASSED          [ 83%]
-tests/test_adjudication.py::test_reset_endpoint PASSED                   [ 91%]
-tests/test_adjudication.py::test_error_cases PASSED                      [100%]
+tests/test_adjudication.py::test_initial_state_all_pending_doors_closed PASSED [  3%]
+tests/test_adjudication.py::test_check_effective_only_when_all_doors_closed PASSED [  7%]
+tests/test_adjudication.py::test_open_triggers_whole_component_and_close_is_sticky PASSED [ 11%]
+tests/test_adjudication.py::test_static_component_propagates_transitively PASSED [ 14%]
+tests/test_adjudication.py::test_disconnected_components_do_not_cross PASSED [ 18%]
+tests/test_adjudication.py::test_same_timestamp_tie_breaks_by_registration_order PASSED [ 22%]
+tests/test_adjudication.py::test_backfill_pending_then_check_then_apply_rejudges_all PASSED [ 25%]
+tests/test_adjudication.py::test_one_shot_backfill_failure_leaves_original_records PASSED [ 29%]
+tests/test_adjudication.py::test_duplicate_backfill_rejected PASSED      [ 33%]
+tests/test_adjudication.py::test_cancel_pending_backfill PASSED          [ 37%]
+tests/test_adjudication.py::test_reset_endpoint PASSED                   [ 40%]
+tests/test_adjudication.py::test_error_cases PASSED                      [ 44%]
+tests/test_return_plans.py::test_star_topology_avoidance_is_3_rounds_with_yield PASSED [ 48%]
+tests/test_return_plans.py::test_chain_staggered_conveyor_two_rounds PASSED [ 51%]
+tests/test_return_plans.py::test_parallel_doors_allow_same_hall_pair_distinct_doors PASSED [ 55%]
+tests/test_return_plans.py::test_head_on_chain_infeasible_returns_reason_and_diagnostics PASSED [ 59%]
+tests/test_return_plans.py::test_closed_route_door_infeasible_names_it PASSED [ 62%]
+tests/test_return_plans.py::test_same_depot_infeasible_with_clear_reason PASSED [ 66%]
+tests/test_return_plans.py::test_unknown_hall_returns_404 PASSED         [ 70%]
+tests/test_return_plans.py::test_zero_rounds_when_both_already_at_depot PASSED [ 74%]
+tests/test_return_plans.py::test_confirm_with_current_doors_dispatches_and_blocks_repeat PASSED [ 77%]
+tests/test_return_plans.py::test_unrelated_door_open_close_does_not_block_dispatch PASSED [ 81%]
+tests/test_return_plans.py::test_close_route_door_before_confirm_voids_and_replans PASSED [ 85%]
+tests/test_return_plans.py::test_replan_impossible_when_last_route_door_closes PASSED [ 88%]
+tests/test_return_plans.py::test_reset_clears_return_plans_and_keeps_api_usable PASSED [ 92%]
+tests/test_return_plans.py::test_reset_succeeds_with_fk_cycles_from_applied_backfill PASSED [ 96%]
+tests/test_return_plans.py::test_return_paths_registered_in_openapi PASSED [100%]
 
 =============================== warnings summary ===============================
-../tmp/pyenv/lib/python3.11/site-packages/fastapi/testclient.py:1
-  /tmp/pyenv/lib/python3.11/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+../tmp/pylibs/fastapi/testclient.py:1
+  /tmp/pylibs/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
     from starlette.testclient import TestClient as TestClient  # noqa
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-======================== 12 passed, 1 warning in 2.17s =========================
+======================== 27 passed, 1 warning in 4.87s =========================

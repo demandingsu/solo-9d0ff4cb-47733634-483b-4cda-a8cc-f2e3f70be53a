@@ -92,11 +92,41 @@ CREATE TABLE IF NOT EXISTS backfills (
     processed_at      TEXT
 );
 
+-- 双器材车回库方案（排程产物 + 确认下发状态机）。
+-- status: pending_confirm=已排程待领班凭方案号确认；dispatched=已核对门况并下发；
+--         voided=下发核对发现途经门已关，旧方案作废（通常由重排的新方案取代）。
+CREATE TABLE IF NOT EXISTS return_plans (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_no               TEXT NOT NULL UNIQUE,   -- 业务方案号，如 RP-0001
+    cart1_label           TEXT NOT NULL,
+    cart2_label           TEXT NOT NULL,
+    start1_id             INTEGER NOT NULL REFERENCES halls(id),
+    depot1_id             INTEGER NOT NULL REFERENCES halls(id),
+    start2_id             INTEGER NOT NULL REFERENCES halls(id),
+    depot2_id             INTEGER NOT NULL REFERENCES halls(id),
+    status                TEXT NOT NULL DEFAULT 'pending_confirm'
+                          CHECK (status IN ('pending_confirm', 'dispatched', 'voided')),
+    min_rounds            INTEGER NOT NULL,
+    schedule_json         TEXT NOT NULL,          -- 完整排程结果（逐轮/途经门/统计/文本）
+    used_door_ids_json    TEXT NOT NULL,          -- 方案途经门 id（有序去重）
+    door_states_json      TEXT NOT NULL,          -- 排程时刻全部门状态快照
+    open_door_codes_json  TEXT NOT NULL,          -- 排程时刻处于开启的门编码
+    note                  TEXT,
+    replanned_from_id     INTEGER REFERENCES return_plans(id),  -- 本方案由哪张旧方案重排而来
+    superseded_by_id      INTEGER REFERENCES return_plans(id),  -- 本方案作废后由哪张新方案取代
+    void_reason           TEXT,
+    confirm_check_json    TEXT,                   -- 确认下发时按已入账门况核对的结果
+    created_at            TEXT NOT NULL,
+    confirmed_at          TEXT,
+    confirmed_by          TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_door_events_door_time
     ON door_events(door_id, occurred_us, reg_seq);
 CREATE INDEX IF NOT EXISTS idx_checks_hall_time
     ON check_records(hall_id, occurred_us, reg_seq);
 CREATE INDEX IF NOT EXISTS idx_backfills_status ON backfills(status);
+CREATE INDEX IF NOT EXISTS idx_return_plans_status ON return_plans(status);
 """
 
 #: 演示用初始拓扑：一条 4 厅链 + 一个 2 厅连通块，共 6 厅 4 门。
@@ -182,9 +212,22 @@ def init_db(db_path: Optional[str] = None, seed: bool = True) -> None:
 
 
 def reset_all(conn: sqlite3.Connection, seed: bool = True) -> None:
-    """清空全部业务数据并重建表（演示 / 反复实测用）。"""
+    """清空全部业务数据并重建表（演示 / 反复实测用）。
+
+    这里做的是整库级 DROP + 重建，而数据中存在外键交叉引用环：
+    ``door_events.backfill_id -> backfills.id`` 与
+    ``backfills.applied_event_id -> door_events.id``，以及
+    ``return_plans`` 的 ``replanned_from_id / superseded_by_id`` 自引用环。
+    连接默认 ``PRAGMA foreign_keys=ON`` 时，DROP TABLE 的隐式删行可能在
+    环上触发 ``FOREIGN KEY constraint failed`` 并使重建半途而废。
+    因此先提交当前事务并对**本连接**关闭外键强制，再执行删表/建表；
+    该连接为请求级连接，用完即关，不影响其他连接。
+    """
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
     conn.executescript(
         """
+        DROP TABLE IF EXISTS return_plans;
         DROP TABLE IF EXISTS door_events;
         DROP TABLE IF EXISTS check_records;
         DROP TABLE IF EXISTS backfills;

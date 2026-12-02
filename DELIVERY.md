@@ -268,3 +268,242 @@ test-results/pytest.txt
    镜像仅由 Compose 本地构建（`museum-patrol-fastapi:1.0.0`）。
 5. 前端仅提供一个零依赖的状态看板与 Swagger 文档，未做独立巡查员/领班 UI；
    所有业务能力均通过 API 与 `/docs` 提供，符合题目“从 /docs 演示”的要求。
+
+---
+---
+
+# 第二阶段交付：双器材车回库 API（2026-12-02 增量）
+
+- 任务：闭馆后领班把两辆器材车送回各自库房；新增回库 API，输入每辆车的起点厅
+  与回库厅，按现有门况排出**轮数最少**的方案；每轮每车可等候或穿过一扇开着的门，
+  到库即停；同轮两车不能走同一扇门、轮末不能停在同一厅；逐轮列出两车停车厅与
+  所走门；门岗照常报开关门；领班凭方案号确认下发，按下发时刻已入账门况核对；
+  途经门已关则旧方案作废、按最新门况重排、新方案须再确认；排不出说明原因；
+  其余门开关不影响下发；用现有 Docker Compose 启动并在 /docs 演示双车避让与
+  下发前关门重排；完工核对改动并自测，写明实现、实测与未完成项。
+- 结论：**pytest 27/27 通过（新增回库用例 15 个，原有 12 个全部保持通过）；
+  对真实 uvicorn 服务的回库端到端脚本 112/112 断言通过；原巡查 e2e 脚本
+  48/48 回归通过；README 固定 curl 序列 20/20 核对通过**（含对“含外键环的
+  富数据库”执行 reset 的回归）。本轮还发现并修复了一个重置接口在外键环数据下
+  500 的潜在缺陷（见第 4 节）。本沙箱仍无 Docker 守护进程，容器级
+  `docker compose up --build` 未能在本机实际执行（见第 6 节），已用与
+  Dockerfile 同系的 Python 3.11 + `requirements.txt` 锁定版本依赖 + 与 CMD
+  完全相同的 uvicorn 启动命令完成真实 HTTP 实测。
+
+## 1. 实现内容
+
+### 1.1 新增核心排程器 `app/routing.py`（纯计算，无 FastAPI/SQLite 依赖）
+
+- `solve_return_plan(halls, doors, door_open, cart1, cart2)`：联合状态 BFS。
+  状态 `(p1, p2)` 为两车当前厅 id；每个状态枚举两车各自的一轮动作
+  （`wait` 或沿**当前开着的**关联门移动到对端厅，动作带门 id/编码/名称与
+  中文说明），对动作组合施加两条硬约束：
+  - 轮末 `q1 != q2`（轮末不同厅）；
+  - 两车均移动时 `door_id` 不同（同轮不同门）。
+  每边耗时一轮，BFS 首次出队目标 `(depot1, depot2)` 的深度即**最少轮数**，
+  父指针重建逐轮方案。
+- **到库即停**：某车当前厅等于其回库厅时，动作表只剩“原地停驶”
+  （`stopped_at_depot=true`），因此到库后不可能再穿门。
+- **确定性规范方案**：穿门动作按 `(door_code, door_id)` 升序、等候排在最后，
+  车 1 动作外层、车 2 内层枚举，BFS 首次发现记父状态；同一输入输出唯一，
+  便于演示与测试锁定（星形避让场景的规范第 1 轮即“车 1 进岔厅、车 2 等候”）。
+- 输出逐轮结构：每轮 `round`、两车 `carts[]`（`action/move|wait`、
+  `from/to_hall_code`、`door_code/door_name`、`note`、`stopped_at_depot`）、
+  `end_halls`、一句中文 `text`；顶层 `rounds`、`used_doors`（有序去重）、
+  `carts`（每车起点/库房与移动/等候轮数）、`stats`、`schedule_text`、约束说明。
+- **不可行诊断** `_diagnose_infeasible()`：对每车分别在“当前开门图”和“门表
+  全图”上 BFS 求通路，给出 `open_reachable`、开放路径厅/门、拓扑路径上当前
+  关闭的门清单；区分三类原因——无全开门通路（点名关闭的门/不同连通分量）、
+  两车回库厅相同、各自可达但联合避让无解（无岔路通道相向顶牛/缺并行门）；
+  另附当前开/关门编码与联合状态探索数。设有 `MAX_JOINT_STATES=100_000`
+  安全上限。
+
+### 1.2 持久化与状态机 `app/return_service.py` + `app/db.py`
+
+- 新表 `return_plans`（`db.py` SCHEMA_SQL，`CREATE TABLE IF NOT EXISTS`，
+  对已有命名卷库启动时自动补建，无需迁移）：方案号 `plan_no`（落库后回填
+  `RP-####`）、两车标签与四个厅 id 外键、`status`
+  （`pending_confirm/dispatched/voided` CHECK）、`min_rounds`、
+  `schedule_json`（完整排程产物）、`used_door_ids_json`、
+  `door_states_json`（排程时刻全部门状态快照）、`open_door_codes_json`、
+  `replanned_from_id` / `superseded_by_id` 两个自引用外键（重排链双向留痕）、
+  `void_reason`、`confirm_check_json`（下发核对结果）、
+  `created_at/confirmed_at/confirmed_by/note`；状态索引。
+- `create_return_plan()`：解析并校验厅编码（不存在 → 404，复用
+  `service.get_hall_by_code`），门况一律取 `adjudication.recompute()` 的
+  `door_states_now`（**已生效门记录**回放；pending 补登不计入），求解；
+  可行则落库为 `pending_confirm` 并返回完整视图；不可行抛 `ApiError(409)`，
+  `detail` 为中文原因、`details` 为完整诊断（不可行请求不落方案行）。
+- `confirm_return_plan(plan_id, confirmed_by)`（方案号确认下发）：
+  1. 方案不存在 → 404；已 `dispatched` → 409 防重复；已 `voided` → 409
+     并提示 `superseded_by_id` 对应的新方案号。
+  2. 按下发时刻重新回放已入账门况，只核对方案 `used_door_ids` 中各门当前状态，
+     生成 `confirm_check`（核对时刻、依据说明、关闭的途经门清单、
+     `other_doors_ignored=true`、`result=ok/stale`）。
+  3. 全部途经门开着 → 置 `dispatched`、写确认人/时间/核对记录，返回
+     `{dispatched:true, result:"dispatched", plan}`。
+  4. 有途经门关闭 → 旧案置 `voided` 并写作废原因；用同一组车输入与**最新门况**
+     重新求解：可行则 `_persist_plan()` 生成新方案号（`replanned_from_id=旧id`），
+     回填旧案 `superseded_by_id`，一次事务提交，返回
+     `{dispatched:false, result:"replan_required", old_plan, new_plan}`
+     （HTTP 200，新方案仍为 `pending_confirm`，须再确认）；
+     重排仍不可行 → 先提交旧案作废，再抛 409，`details` 含 `voided_plan`
+     与 `replan` 诊断。
+- **其余门不参与核对**：核对集合仅为方案途经门；无关门（含其开关）不影响下发，
+  有专门测试与 demo 步骤锁定。
+- `reset_all()` 增强（见第 4 节缺陷修复）：重置前 `commit()` 并对请求连接
+  `PRAGMA foreign_keys=OFF`，保证含外键环的富数据库也能整库重建。
+
+### 1.3 HTTP 层 `app/main.py` / `app/schemas.py` / 根看板
+
+- 新 Tag「6. 回库调度（双器材车：最少轮避让排程 / 方案号确认下发 / 关门作废重排）」，
+  原演示管理顺延为 7；FastAPI 应用描述补充回库规则与接口流程。
+- 4 个路由：`POST /api/return-plans`（201）、`GET /api/return-plans`、
+  `GET /api/return-plans/{plan_id}`、`POST /api/return-plans/{plan_id}/confirm`
+  （body 可选 `PlanConfirmRequest{confirmed_by}`，无 body 也可调用）；
+  业务错误统一走既有 `ApiError` → JSON `{detail, details}` 处理。
+- 请求模型 `CartRouteInput`（`cart_label` 可选、厅编码 pattern 校验、
+  Swagger examples）与 `ReturnPlanCreate`、`PlanConfirmRequest`，全部带
+  中文 Field 说明，`/docs` 可直接逐字段填写演示。
+- 根路径中文看板新增「双器材车回库方案」面板：拉取 `/api/return-plans`
+  渲染方案号、状态徽章（待确认/已下发/已作废）、两车路线、轮数、确认人/时间、
+  作废说明，并新增回库 JSON 入口按钮与演示脚本提示。
+
+### 1.4 实测脚本与文档
+
+- 新增 `scripts/return_demo.py`（纯标准库，112 项断言）：时间戳编码保证可重复
+  执行；场景 A 星形避让拓扑（5 厅 4 门）验证 3 轮规范让行方案并逐轮校验全部
+  约束，脚本内**独立实现**联合 BFS 交叉核对最少轮数，随后确认下发、重复确认 409；
+  场景 B 矩形双通路（8 厅 6 门）先排北道 2 轮旧案 RP-0002，下发前关闭其第 1 轮
+  途经门 → confirm 返回 `replan_required`、旧案 voided、新案 RP-0003 改走南道
+  2 轮且避开关门；再关闭无关门 W → 新案确认仍 dispatched；旧案号再确认 409 且
+  提示新号；场景 C 门未开 409 点名关门、相向顶牛链 409 给联合避让原因。
+- `README.md` 新增第 4 章（排程口径、状态机语义、可反复执行的固定 curl 序列、
+  脚本用法），API 一览表补 4 个端点，测试/目录章节更新为 27 测试与新文件。
+- 实测原始输出：`docs/pytest-transcript.txt`（27 passed）、
+  `docs/return-demo-transcript.txt`（112/0）、`docs/e2e-transcript.txt`
+  （48/0 回归）、`docs/reset-curl-verify.txt`（固定 curl 序列 20/20）；
+  `test-results/pytest.txt` 同步为 27 测试结果。
+
+## 2. 需求逐条对照
+
+| 题目要求 | 落地 / 验证 |
+| --- | --- |
+| 加个回库 API，输入每辆车起点厅和回库厅 | `POST /api/return-plans`，`cart1/cart2` 各含 `start_hall_code/depot_hall_code`；未知厅 404（`test_unknown_hall_returns_404`） |
+| 按现有门况排轮数最少的方案 | 门况取已入账门记录回放；联合状态 BFS 最短深度；测试与 demo 均用独立 BFS 交叉核对（星形 3、错峰链 2、绕行 1/重排 3） |
+| 每轮每车可原地等候，也可穿过一扇开着的门 | 动作集 `wait` + 开着的关联门移动，每车每轮至多一门；`assert_schedule_legal`/脚本逐轮断言 |
+| 到库就停 | 到库后动作只剩 wait；测试校验“到达后所有后续轮只等候且停在库房” |
+| 两车同轮不能走同一扇门 | 转移过滤 `door_id` 相同且均移动；测试 `test_star...`/`test_chain...` 与 demo 逐轮断言；并行门同厅对不同编码可同轮使用（`test_parallel_doors...`） |
+| 轮末也不能停在同一个厅 | 转移过滤 `q1==q2`；全部方案逐轮断言 `end_halls` 不同 |
+| 逐轮列出两车停在哪个厅、走哪扇门 | 每轮 `carts[]` 含 `to_hall_code/door_code` 与中文 `text`；README/transcript 有可读轮表 |
+| 排程时门岗照常报开关门 | 复用既有 `POST /api/door-events`，排程/确认实时读最新已入账门况；demo 步骤 8/11 门岗关门 |
+| 领班凭方案号确认下发 | `POST /api/return-plans/{id}/confirm`，方案号 `RP-####`/数字 id 均可在路径使用；记录确认人/时间 |
+| 按下发生效时已入账的门况核对 | confirm 内重新 `recompute` 回放 `door_events`；`confirm_check.basis` 写明口径；pending 补登不计入 |
+| 途经门若已关，旧方案作废，按最新门况重排，新方案须再确认 | confirm 检测关闭途经门 → 旧案 voided + 自动建新案（新号、pending、双向链接）→ 对新 id 再 confirm 才 dispatched；`test_close_route_door_before_confirm_voids_and_replans` + demo 场景 B + curl 序列 |
+| 排不出就说明原因 | 409 + `reason` + `details` 诊断（关门点名、独立通路、联合死锁、同库）；6 个不可行测试/2 个 demo 场景覆盖 |
+| 其余门的开关不影响下发 | 核对仅覆盖 `used_door_ids`；`test_unrelated_door_open_close_does_not_block_dispatch` 与 demo 步骤 11–12（关闭无关门 W 后新案照常下发） |
+| 用现有 Docker Compose 启动，在 /docs 演示双车避让和下发前关门重排 | Compose/Dockerfile 未改、YAML 校验通过；新接口在 `/docs` 分组 6 带中文说明；`return_demo.py` 对运行服务演示两主线；README 4.2 给出 /docs 等价 curl 序列 |
+| 完工前核对改动并自测，写明实现、实测、未完成项 | compileall、27 pytest、112+48 e2e、20 curl 核对、日志无 traceback、文件清点（见第 5、6 节） |
+
+## 3. 实测结果（最终代码，干净库 `/tmp/return-final.db`，uvicorn 与 Docker CMD 同命令）
+
+环境：Python 3.11.2（沙箱系统 Python，无 pip/ensurepip；用 pip wheel 引导后
+经清华镜像把 `fastapi==0.165.0`、`uvicorn[standard]==0.55.0`、pytest 9.2.0、
+httpx 0.29.0 等装入 `/tmp/pylibs`，版本与第一阶段 transcript 一致），
+`PYTHONPATH=/tmp/pylibs` 启动 `python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000`，
+`MUSEUM_DB=/tmp/return-final.db MUSEUM_SEED=1`。
+
+1. **pytest：27 passed**（`docs/pytest-transcript.txt`）。新增 15 个回库测试
+   全部通过，原 12 个巡查/补登测试无回归；唯一 warning 是 Starlette 对新版
+   httpx TestClient 的弃用提示，不影响结果。
+2. **回库端到端：112/112 通过，退出码 0**（`docs/return-demo-transcript.txt`，
+   批次 `1202153511`）。关键观察：
+   - 场景 A 星形拓扑方案 RP-0001 = 3 轮：
+     `第1轮 车1 停 Q 走 RD…PQ（P→Q）；车2 停 S 原地等候`；
+     `第2轮 车1 停 R 走 DQR；车2 停 Q 走 DSQ`；
+     `第3轮 车1 停 R 已到库停驶；车2 停 T 走 DQT`；
+     独立 BFS 最优值同为 3；确认后 dispatched，重复确认 409。
+   - 场景 B：旧案 RP-0002 北道 2 轮（R1 车1 走 N1、车2 走 UV；R2 车1 走 N2）；
+     关闭 N1 后 confirm → 200 `replan_required`，RP-0002 voided（原因点名 N1、
+     核对 `result=stale`、`closed_used_doors=[N1]`），新案 RP-0003 改走南道
+     S1/S2 仍 2 轮且独立 BFS 一致；旧号再确认 409 并提示 RP-0003；
+     关闭无关门 W 后确认 RP-0003 → dispatched，核对 `closed_used_doors=[]`、
+     `other_doors_ignored=true`；旧案 `superseded_by_id=3`。
+   - 场景 C：未开门 → 409 且 detail 点名门编码；相向顶牛链 → 409 联合避让原因。
+3. **原巡查 e2e：48/48 通过**（`docs/e2e-transcript.txt` 已用最终代码刷新），
+   证明新增表/路由/看板改动未影响既有两条主线。
+4. **README 固定 curl 序列：20/20 通过**（`docs/reset-curl-verify.txt`）：
+   reset → 场景一 RP-0001（A→C/B→D，2 轮错峰）确认下发 → 登记 D5 绕行门 →
+   场景二 RP-0002（A→D/E→F，D5 直达 1 轮）→ 关 D5 → confirm 2 得
+   RP-0003（链上 3 轮，途经序 `D1,D4,D2,D3`）→ confirm 3 下发；列表终态
+   `RP-0001 dispatched(2轮)`、`RP-0002 voided(1轮)`、`RP-0003 dispatched(3轮)`。
+   该序列的第 0 步 reset 运行在已被两个 demo 写入“外键环富数据”的同一库上
+   （见第 4 节），是对重置修复的真实回归验证。
+5. 运行期服务日志 `/tmp/uvicorn-final.log` 中 `Traceback`/`500 Internal`
+   计数为 0；`/docs` 200、`/` 200（含回库面板）、`/openapi.json` 含三个新路径
+   与排序正确的 7 个 Tag；`docker-compose.yml` 经 PyYAML 解析断言
+   （端口 `8000:8000`、`MUSEUM_DB=/data/museum.db`、命名卷
+   `museum-patrol-data`、healthcheck）。
+
+## 4. 本轮自测发现并修复的缺陷：reset 在外键环数据下 500
+
+- **现象**：在同一服务库上先跑回库 demo（产生 RP-0002↔RP-0003 自引用重排链）
+  再跑巡查 e2e（产生已生效补登的 `door_events.backfill_id ↔
+  backfills.applied_event_id` 交叉环），随后执行 README 序列的
+  `POST /api/admin/reset` 返回 500；日志
+  `sqlite3.IntegrityError: FOREIGN KEY constraint failed`，定位在
+  `app/db.py` `reset_all()` 的 DROP `executescript`（连接 `PRAGMA
+  foreign_keys=ON` 下 DROP TABLE 的隐式删行在交叉环上触发约束）。
+  脚本在第一条 `return_plans` 已删后于 `door_events` 处中止，导致
+  `return_plans` 表缺失而其余旧表保留，之后所有回库接口 500。
+- **为何既有测试没抓到**：第一阶段的 reset 测试只在空/仅种子库上调用 reset；
+  新增的回库 reset 测试最初也只有一张无自引用链接的方案行；只有“富数据 +
+  外键环 + reset”组合才触发。
+- **修复**：`reset_all()` 在整库重建前 `conn.commit()` 并对该请求级连接执行
+  `PRAGMA foreign_keys = OFF`，再 DROP/CREATE/播种；连接随请求关闭，不影响
+  其他连接。新增回归测试 `test_reset_succeeds_with_fk_cycles_from_applied_backfill`
+  （HTTP 链路制造已生效补登环 + 回库方案后 reset 必须 200 且服务立即可用）。
+  另用独立脚本对照：旧 DROP 逻辑在环数据上稳定复现
+  `FOREIGN KEY constraint failed`，修复后的 `reset_all` 成功重建并播种 6 厅、
+  新表就位。修复后重跑全部 27 测试与上述全部 live 实测，reset 均 200、日志无 500。
+
+## 5. 交付前核对（改动清单）
+
+- 新增：`app/routing.py`、`app/return_service.py`、
+  `tests/test_return_plans.py`（15 用例）、`scripts/return_demo.py`、
+  `docs/return-demo-transcript.txt`、`docs/reset-curl-verify.txt`；
+  刷新：`docs/pytest-transcript.txt`、`docs/e2e-transcript.txt`、
+  `test-results/pytest.txt`。
+- 修改：`app/db.py`（return_plans 表/索引、reset 删表清单与 FK 修复）、
+  `app/schemas.py`（3 个回库模型）、`app/main.py`（Tag/4 路由/应用描述/
+  根看板回库面板）、`app/__init__.py`（模块说明）、`README.md`（第 4 章与
+  API/测试/目录章节）、`DELIVERY.md`（本报告）。
+- `python3 -m compileall app scripts` 通过；工作区内无 `*.db`/`*.db-*`
+  实测库（全部位于 `/tmp`）；未执行 git commit（用户未要求）。
+- `docker-compose.yml`、`Dockerfile`、`requirements.txt` 本轮无需改动
+  （新表随应用启动 `CREATE TABLE IF NOT EXISTS` 自动建立；依赖未增加，
+  排程器仅用标准库）。
+
+## 6. 未完成项 / 限制（本轮）
+
+1. **仍未在本沙箱实际执行 `docker compose up --build`**：环境无 `docker`/
+   `podman`/`nerdctl`、无 `/var/run/docker.sock`，uid=1001 无 sudo，
+   user namespace 不可用（与第一阶段相同）。已用 Python 3.11 + 锁定依赖
+   （与镜像 `python:3.12-slim` 同系、依赖版本与第一阶段容器等价验证一致）+
+   与 Docker CMD 相同的 uvicorn 命令完成真实服务实测，并校验 Compose YAML；
+   **请在有 Docker 的验收环境执行 `docker compose up --build` 后运行
+   `python3 scripts/return_demo.py` 完成容器级验收**（若构建网络访问 PyPI
+   受限，需配置内网镜像；本轮本机实测使用了清华镜像装依赖，不影响
+   `requirements.txt` 固定版本与 Docker 构建）。
+2. **回库只到“方案 + 下发留痕”**：不模拟两车按轮次实际行驶、不接收执行
+   回传/轮次确认；题目要求的排程与确认-重排闭环已完整实现并可演示。
+3. **排程为当前门况快照下的一次性最优解**：方案不随执行过程中的门况变化
+   自动推进；门况变化的处置点定义在“确认下发”时刻（题目明确的核对点）。
+   若后续需要执行中重排，可在轮次执行接口上复用 `routing.solve_return_plan`。
+4. 沿用既有限制：无鉴权/角色/签名、未做并发压测（SQLite + busy_timeout
+   适配低频演示）、前端为零依赖看板 + Swagger；回库算法面向博物馆稀疏图，
+   设了 10 万联合状态保护，超大规模稠密拓扑需改增量/启发式。
+5. 边界口径：两车初始已在各自库房时返回 0 轮方案；两车指定同一回库厅时
+   按“轮末不同厅 + 到库即停”判定不可行并给出明确原因（0 轮且同厅的
+   字面情形仅在两车初始都已在该厅时成立）；最优方案并列时采用固定字典序
+   规范解（不额外优化等候轮数等次级目标）。

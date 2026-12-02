@@ -74,3 +74,45 @@ class ResetRequest(BaseModel):
         False,
         description="演示用：必须显式传 true 才会清空全部数据并重建初始拓扑。",
     )
+
+
+class CartRouteInput(BaseModel):
+    """一辆器材车的回库输入：起点厅 + 回库厅（各自库房）。"""
+
+    cart_label: Optional[str] = Field(
+        None, max_length=32,
+        description="车辆标识，如“器材车1”；留空时按位置默认“器材车1/器材车2”。",
+        examples=["器材车1"],
+    )
+    start_hall_code: str = Field(
+        ..., min_length=1, max_length=32, pattern=r"^[A-Za-z0-9_-]+$",
+        description="该车当前所在的起点厅编码（须已通过 /api/halls 登记）",
+        examples=["A"],
+    )
+    depot_hall_code: str = Field(
+        ..., min_length=1, max_length=32, pattern=r"^[A-Za-z0-9_-]+$",
+        description="该车要返回的库房（回库厅）编码；到库即停",
+        examples=["D"],
+    )
+
+
+class ReturnPlanCreate(BaseModel):
+    """双车回库排程请求：输入两辆车各自的起点厅与回库厅。
+
+    服务按**当前已入账门况**（已生效开关门记录回放得到的门状态）做联合
+    状态 BFS，返回轮数最少且满足避让约束的逐轮方案；排不出时返回 409
+    并在 details 中给出原因与诊断（每车独立通路、关闭的途经门等）。
+    """
+
+    cart1: CartRouteInput = Field(..., description="第一辆器材车：起点厅与回库厅")
+    cart2: CartRouteInput = Field(..., description="第二辆器材车：起点厅与回库厅")
+    note: Optional[str] = Field(None, max_length=500, description="备注（如车型、载重）")
+
+
+class PlanConfirmRequest(BaseModel):
+    """领班凭方案号确认下发时的可选信息。"""
+
+    confirmed_by: Optional[str] = Field(
+        None, max_length=64, description="确认下发的领班姓名/工号；留空记为“领班”",
+        examples=["领班-王"],
+    )

@@ -1,0 +1,43 @@
+== 0) reset ==
+== 1) 打开 D1-D3 ==
+  PASS: open D1 (201)
+  PASS: open D2 (201)
+  PASS: open D3 (201)
+== 2) 场景一：A->C / B->D 错峰避让，期望 2 轮，id=1 ==
+  PASS: plan1 id (1)
+  PASS: plan1 min_rounds (2)
+   方案文本:
+   第 1 轮：器材车1 停 B，走 D1（A→B）；器材车2 停 C，走 D2（B→C）。
+   第 2 轮：器材车1 停 C，走 D2（B→C）；器材车2 停 D，走 D3（C→D）。
+== 3) 确认方案 1 ==
+  PASS: plan1 dispatched (True)
+== 4) 登记绕行门 D5(A-D)，开 D5 与 D4 ==
+  PASS: create D5 (201)
+  PASS: open D5 (201)
+  PASS: open D4 (201)
+== 5) 场景二旧方案：A->D / E->F，D5 直达期望 1 轮，id=2 ==
+  PASS: plan2 id (2)
+  PASS: plan2 min_rounds=1 (1)
+  PASS: plan2 used doors (D5,D4)
+   第 1 轮：器材车1 停 D，走 D5（A→D）；器材车2 停 F，走 D4（E→F）。
+== 6) 下发前关闭 D5 ==
+  PASS: close D5 (201)
+== 7) 凭旧方案号 2 确认 -> 作废 + 重排 RP-0003（3 轮走链） ==
+  PASS: confirm2 result (replan_required)
+  PASS: new plan id=3 (3)
+  PASS: new plan 3 rounds (3)
+  PASS: old plan voided (voided)
+   新方案文本:
+   第 1 轮：器材车1 停 B，走 D1（A→B）；器材车2 停 F，走 D4（E→F）。
+   第 2 轮：器材车1 停 C，走 D2（B→C）；器材车2 停 F，已到库停驶。
+   第 3 轮：器材车1 停 D，走 D3（C→D）；器材车2 停 F，已到库停驶。
+  PASS: new used order=D1,D4,D2,D3
+== 8) 凭新方案号 3 再次确认 -> 下发 ==
+  PASS: plan3 dispatched (True)
+  PASS: plan3 status (dispatched)
+== 9) 方案列表终态 ==
+   RP-0001 dispatched       2轮 by=领班-王
+   RP-0002 voided           1轮 by=None
+   RP-0003 dispatched       3轮 by=领班-王
+
+README CURL VERIFY: PASS=20 FAIL=0

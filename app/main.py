@@ -19,7 +19,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import __version__, service
+from . import __version__, return_service, service
 from .adjudication import recompute
 from .db import DB_PATH, connect, init_db
 from .schemas import (
@@ -28,7 +28,9 @@ from .schemas import (
     DoorCreate,
     DoorEventCreate,
     HallCreate,
+    PlanConfirmRequest,
     ResetRequest,
+    ReturnPlanCreate,
 )
 
 TAGS_MASTER = "1. 基础数据（展厅 / 门）"
@@ -36,7 +38,8 @@ TAGS_DOOR = "2. 开关门记录（实时登记）"
 TAGS_CHECK = "3. 查空记录（巡查员上报）"
 TAGS_BACKFILL = "4. 漏报补登（申请 / 生效 / 失败）"
 TAGS_FOREMAN = "5. 领班查询（还得再巡的展厅）"
-TAGS_ADMIN = "6. 演示管理"
+TAGS_RETURN = "6. 回库调度（双器材车：最少轮避让排程 / 方案号确认下发 / 关门作废重排）"
+TAGS_ADMIN = "7. 演示管理"
 
 ROOT_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -77,6 +80,7 @@ ROOT_HTML = """<!doctype html>
   <div style="margin:8px 0 16px">
     <a class="btn" href="/docs">打开 Swagger /docs 演示</a>
     <a class="btn secondary" href="/api/foreman/halls">领班查询 JSON</a>
+    <a class="btn secondary" href="/api/return-plans">回库方案 JSON</a>
     <a class="btn secondary" href="/api/health">健康检查</a>
     <button class="btn secondary" onclick="load()">刷新状态</button>
   </div>
@@ -85,14 +89,30 @@ ROOT_HTML = """<!doctype html>
     <thead><tr><th>展厅</th><th>名称</th><th>状态</th><th>当前开启的门</th><th>最近生效查空</th></tr></thead>
     <tbody id="rows"></tbody>
   </table>
+
+  <h2 style="margin:28px 0 10px;font-size:18px;color:#0f3d56">双器材车回库方案</h2>
+  <table>
+    <thead><tr><th>方案号</th><th>状态</th><th>车1 路线</th><th>车2 路线</th><th>最少轮数</th><th>确认人/时间</th><th>说明</th></tr></thead>
+    <tbody id="planRows"><tr><td colspan="7" class="note">加载中…</td></tr></tbody>
+  </table>
   <p class="note">
-    规则：初始各厅待查、门全关；查空仅在该厅全部门关闭时生效；开门后其连通区域内若仍有待查厅，
+    回库演示：在 <code>/docs</code> 的「6. 回库调度」分组中
+    <code>POST /api/return-plans</code> 输入两车起点厅/回库厅（按当前门况求最少轮避让方案，
+    同轮不同门、轮末不同厅、到库即停），再用返回的 <code>id</code> 调
+    <code>POST /api/return-plans/{id}/confirm</code> 凭方案号确认下发；
+    下发前若门岗上报途经门关闭，确认时旧方案自动作废并重排为新方案号，须再次确认。
+    无人值守实测：<code>python3 scripts/return_demo.py --base-url http://localhost:8000</code>
+    （覆盖双车避让、下发前关门重排、无关门开关不影响下发、排不出原因）。
+  </p>
+  <p class="note">
+    巡查规则：初始各厅待查、门全关；查空仅在该厅全部门关闭时生效；开门后其连通区域内若仍有待查厅，
     整个连通区域标记重巡，关门不撤销；漏报开关门可补登，补登成功后用补齐的门记录与全部历史查空重判，
     补登失败则维持原判定。完整端到端实测脚本：<code>python3 scripts/e2e_demo.py --base-url http://localhost:8000</code>
   </p>
 </main>
 <script>
 const STATE_LABEL = {pending:['初始待查','b-pending'], awaiting_recheck:['等待复查','b-recheck'], clear:['查空通过','b-clear']};
+const PLAN_LABEL = {pending_confirm:['待确认下发','b-pending'], dispatched:['已下发','b-clear'], voided:['已作废','b-recheck']};
 async function load(){
   const r = await fetch('/api/foreman/halls'); const d = await r.json();
   document.getElementById('cards').innerHTML = `
@@ -109,6 +129,27 @@ async function load(){
       <td><span class="badge ${cls}">${label}</span></td>
       <td>${doors}</td><td>${h.last_effective_check_at || '—'}</td></tr>`;
   }).join('');
+  loadPlans();
+}
+async function loadPlans(){
+  try {
+    const r = await fetch('/api/return-plans'); const plans = await r.json();
+    const body = document.getElementById('planRows');
+    if (!plans.length) { body.innerHTML = '<tr><td colspan="7" class="note">暂无回库方案；可在 /docs 调用 POST /api/return-plans 创建。</td></tr>'; return; }
+    body.innerHTML = plans.slice().reverse().map(p => {
+      const [label, cls] = PLAN_LABEL[p.status] || [p.status, 'b-pending'];
+      const route = c => `${c.start_hall_code} → ${c.depot_hall_code}`;
+      const who = p.confirmed_by ? `${p.confirmed_by}<br/><span class="note">${(p.confirmed_at||'').replace('T',' ').slice(0,19)}</span>` : '—';
+      const note = p.status === 'voided' ? (p.void_reason || '') : (p.superseded_by_id ? `被 RP-${String(p.superseded_by_id).padStart(4,'0')} 取代` : '');
+      return `<tr><td><code>${p.plan_no}</code><br/><span class="note">#${p.id}</span></td>
+        <td><span class="badge ${cls}">${label}</span></td>
+        <td>${p.cart1_label}：<code>${route(p.carts[0]||{})}</code></td>
+        <td>${p.cart2_label}：<code>${route(p.carts[1]||{})}</code></td>
+        <td>${p.min_rounds}</td><td>${who}</td><td class="note">${note}</td></tr>`;
+    }).join('');
+  } catch (e) {
+    document.getElementById('planRows').innerHTML = '<tr><td colspan="7" class="note">回库方案加载失败：' + e + '</td></tr>';
+  }
 }
 load();
 </script>
@@ -131,6 +172,12 @@ def create_app(db_path: str | None = None, seed: bool = True) -> FastAPI:
             "4. 开门后，若该门所属连通区域内仍有待查厅，**整个连通区域重巡**，关门不撤销；\n"
             "5. 漏报开关门可补登：pending 补登不影响当前判定；apply 成功后按补齐的门记录与"
             "此前全部查空**全量重判**；补登失败维持原门记录判定。\n\n"
+            "**回库调度（双器材车）**：`POST /api/return-plans` 输入两车起点厅/回库厅，"
+            "按当前已入账门况排出**轮数最少**的逐轮方案（每轮每车等候或穿过一扇开着的门；"
+            "同轮不同门、轮末不同厅、到库即停）；领班凭方案号调用 "
+            "`POST /api/return-plans/{id}/confirm` 确认下发，下发时核对已入账门况——"
+            "途经门若已关则旧方案作废并自动按最新门况重排为新方案号，须再次确认；"
+            "其余门的开关不影响下发；排不出时返回 409 并说明原因。\n\n"
             "Docker Compose 启动后从 <code>/docs</code> 开始演示。"
         ),
         openapi_tags=[
@@ -139,6 +186,7 @@ def create_app(db_path: str | None = None, seed: bool = True) -> FastAPI:
             {"name": TAGS_CHECK, "description": "巡查员查空上报，收单留痕，是否生效由引擎判定"},
             {"name": TAGS_BACKFILL, "description": "漏报事件补登：申请 → 校验生效 / 失败驳回"},
             {"name": TAGS_FOREMAN, "description": "领班接口：还得再巡的展厅与完整判定快照"},
+            {"name": TAGS_RETURN, "description": "两辆器材车回库：最少轮联合排程、避让约束、方案确认下发、下发前关门作废重排"},
             {"name": TAGS_ADMIN, "description": "演示环境重置"},
         ],
     )
@@ -315,6 +363,49 @@ def create_app(db_path: str | None = None, seed: bool = True) -> FastAPI:
              summary="领班完整快照：每个厅的待巡状态、依据、门状态、查空判定与触发记录")
     def foreman_halls(conn: sqlite3.Connection = Depends(get_db)) -> dict[str, Any]:
         return recompute(conn)
+
+    # ------------------------------------------------------------ 回库调度（双器材车）
+
+    @app.post("/api/return-plans", tags=[TAGS_RETURN], status_code=201,
+              summary="排双车回库方案：输入两车起点厅/回库厅，按当前门况求最少轮避让方案")
+    def create_return_plan(body: ReturnPlanCreate,
+                           conn: sqlite3.Connection = Depends(get_db)) -> dict[str, Any]:
+        """排程成功返回 201 与完整逐轮方案（状态 pending_confirm，带方案号 RP-####）。
+
+        当前门况取自**已生效门记录**的全量回放（pending 补登不计入）。
+        若在“同轮不同门、轮末不同厅、到库即停”约束下排不出，返回 409，
+        ``detail`` 为中文原因，``details`` 含每车独立通路与关闭途经门等诊断。
+        """
+        return return_service.create_return_plan(conn, body)
+
+    @app.get("/api/return-plans", tags=[TAGS_RETURN],
+             summary="回库方案列表（按方案号升序，含待确认/已下发/已作废状态）")
+    def list_return_plans(conn: sqlite3.Connection = Depends(get_db)) -> list[dict[str, Any]]:
+        return return_service.list_plans(conn)
+
+    @app.get("/api/return-plans/{plan_id}", tags=[TAGS_RETURN],
+             summary="按方案号查看回库方案详情（逐轮停车厅与所走门、核对记录）")
+    def get_return_plan(plan_id: int,
+                        conn: sqlite3.Connection = Depends(get_db)) -> dict[str, Any]:
+        return return_service.get_plan_view(conn, plan_id)
+
+    @app.post("/api/return-plans/{plan_id}/confirm", tags=[TAGS_RETURN],
+              summary="领班凭方案号确认下发：按已入账门况核对；途经门已关则作废并自动重排")
+    def confirm_return_plan(plan_id: int, body: PlanConfirmRequest | None = None,
+                            conn: sqlite3.Connection = Depends(get_db)) -> dict[str, Any]:
+        """两种结果：
+
+        * 核对通过 → ``200 {"dispatched": true, "result": "dispatched", "plan": ...}``；
+        * 途经门已关 → 旧方案 voided，自动重排为新方案号，返回
+          ``{"dispatched": false, "result": "replan_required", "old_plan": ...,
+          "new_plan": ...}``，须对 ``new_plan.id`` 再次调用本接口确认；
+        * 旧方案作废后仍排不出 → 409（旧方案已 voided，details 含重排诊断）；
+        * 重复确认已下发/已作废方案 → 409。
+
+        方案未途经的门（其余门）开关不参与核对，不影响下发。
+        """
+        confirmer = body.confirmed_by if body is not None else None
+        return return_service.confirm_return_plan(conn, plan_id, confirmer)
 
     # ------------------------------------------------------------ 演示管理
 
